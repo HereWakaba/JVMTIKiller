@@ -115,6 +115,7 @@ static std::set<jmethodID> g_damage_methods;
 static jmethodID g_health_zero_methods[16]{};
 static volatile LONG g_health_zero_method_count = 0;
 static volatile LONG g_health_zero_forced = 0;
+static jmethodID g_event_dispatch_method = nullptr;
 static std::set<jmethodID> g_player_dead_methods;
 static std::set<jmethodID> g_player_alive_methods;
 static std::set<jmethodID> g_player_show_death_screen_methods;
@@ -382,6 +383,7 @@ static void* native_stub_for_method(const char*, const char*);
 static bool is_success_semantics_method(const char*);
 static bool is_jdk_platform_class(const std::string&);
 static bool is_platform_dependency_class(const std::string&);
+static bool is_trusted_jdk_class_loader(jvmtiEnv*, JNIEnv*, jobject);
 static jclass find_loaded_class_global(jvmtiEnv*, JNIEnv*,
                                        const char* signature);
 static bool should_log_profile_rate(void*, const char*);
@@ -876,6 +878,57 @@ static bool register_health_helper(JNIEnv* jni, jclass living) {
     return true;
 }
 
+static bool register_event_dispatch_method(jvmtiEnv* env, jclass klass) {
+    if (env == nullptr || klass == nullptr) {
+        return false;
+    }
+    if (g_event_dispatch_method != nullptr) {
+        return true;
+    }
+    jint method_count = 0;
+    jmethodID* methods = nullptr;
+    if (original_GetClassMethods(env, klass, &method_count, &methods) !=
+            JVMTI_ERROR_NONE || methods == nullptr) {
+        return false;
+    }
+    jmethodID target = nullptr;
+    for (jint index = 0; index < method_count; ++index) {
+        char* name = nullptr;
+        char* signature = nullptr;
+        char* generic = nullptr;
+        if (original_GetMethodName(env, methods[index], &name, &signature,
+                                   &generic) == JVMTI_ERROR_NONE &&
+            name != nullptr && signature != nullptr &&
+            strcmp(name, "dispatch") == 0 &&
+            strcmp(signature,
+                   "(ILjava/lang/Object;Ljava/lang/Object;)I") == 0) {
+            target = methods[index];
+        }
+        if (name != nullptr) original_Deallocate(
+                env, reinterpret_cast<unsigned char*>(name));
+        if (signature != nullptr) original_Deallocate(
+                env, reinterpret_cast<unsigned char*>(signature));
+        if (generic != nullptr) original_Deallocate(
+                env, reinterpret_cast<unsigned char*>(generic));
+        if (target != nullptr) {
+            break;
+        }
+    }
+    original_Deallocate(env, reinterpret_cast<unsigned char*>(methods));
+    if (target == nullptr) {
+        logf("NATIVE_EVENT method missing class=wakaba/hiiro/jvmtikiller/jni/NativeEventDispatch");
+        return false;
+    }
+    const jvmtiError error = original_SetBreakpoint(env, target, 0);
+    if (error != JVMTI_ERROR_NONE) {
+        logf("NATIVE_EVENT breakpoint failed error=%d", error);
+        return false;
+    }
+    g_event_dispatch_method = target;
+    logf("NATIVE_EVENT breakpoint active method=%p", target);
+    return true;
+}
+
 static bool breakpoint_player_this(jvmtiEnv* env, JNIEnv* jni, jthread thread,
                                    jobject* self_out) {
     if (self_out == nullptr) {
@@ -1081,6 +1134,11 @@ static void rearm_player_defense_breakpoints() {
             ++rearmed;
         }
     }
+    if (g_event_dispatch_method != nullptr &&
+        original_SetBreakpoint(g_env, g_event_dispatch_method, 0) ==
+                JVMTI_ERROR_NONE) {
+        ++rearmed;
+    }
     if (rearmed > 0) {
         static volatile LONG rearm_log_count = 0;
         if (InterlockedIncrement(&rearm_log_count) <= 8) {
@@ -1201,8 +1259,7 @@ static void refresh_player_defense_breakpoints(JNIEnv* jni) {
     }
 }
 
-static jint JNICALL native_force_kill(
-        JNIEnv* jni, jclass, jobject, jobject targets) {
+static jint run_force_kill(JNIEnv* jni, jobject targets) {
     if (jni == nullptr || targets == nullptr) {
         return 0;
     }
@@ -1337,10 +1394,85 @@ static jint JNICALL native_force_kill(
     return killed;
 }
 
+static jint JNICALL native_force_kill(
+        JNIEnv* jni, jclass, jobject, jobject targets) {
+    return run_force_kill(jni, targets);
+}
+
 static void JNICALL native_summon_tai_chi_paradoxist(
         JNIEnv* jni, jclass, jdouble x, jdouble y, jdouble z, jfloat yaw);
 static void JNICALL native_set_paradox_camera_provider(
         JNIEnv* jni, jclass, jclass provider_class);
+
+// Called from the JVMTI Breakpoint event installed on
+// NativeEventDispatch.dispatch(int, Object, Object).  The Java method is an
+// ordinary Java method; there is no native-method binding to strip.  Arguments
+// are read from the frame at the breakpoint and the result is returned through
+// ForceEarlyReturnInt.
+static void dispatch_native_event(jvmtiEnv* env, JNIEnv* jni, jthread thread) {
+    if (env == nullptr || jni == nullptr || thread == nullptr) {
+        return;
+    }
+    jint event = -1;
+    if (original_GetLocalInt(env, thread, 0, 0, &event) != JVMTI_ERROR_NONE) {
+        original_ForceEarlyReturnInt(env, thread, -1);
+        return;
+    }
+    jobject arg0 = nullptr;
+    jobject arg1 = nullptr;
+    if (original_GetLocalObject(env, thread, 0, 1, &arg0) != JVMTI_ERROR_NONE) {
+        arg0 = nullptr;
+    }
+    if (original_GetLocalObject(env, thread, 0, 2, &arg1) != JVMTI_ERROR_NONE) {
+        arg1 = nullptr;
+    }
+    jint result = -1;
+    switch (event) {
+        case 1:
+            result = run_force_kill(jni, arg1);
+            break;
+        case 2:
+            if (arg0 != nullptr) {
+                jdouble values[4]{};
+                if (jni->GetArrayLength(reinterpret_cast<jdoubleArray>(arg0)) >= 4) {
+                    jni->GetDoubleArrayRegion(
+                            reinterpret_cast<jdoubleArray>(arg0), 0, 4, values);
+                    if (!jni->ExceptionCheck()) {
+                        native_summon_tai_chi_paradoxist(
+                                jni, nullptr, values[0], values[1], values[2],
+                                static_cast<jfloat>(values[3]));
+                        result = 1;
+                    }
+                }
+            }
+            break;
+        case 3:
+            if (arg0 != nullptr) {
+                native_set_paradox_camera_provider(
+                        jni, nullptr, reinterpret_cast<jclass>(arg0));
+                result = 1;
+            }
+            break;
+        case 4:
+            result = 1;
+            break;
+        default:
+            break;
+    }
+    if (jni->ExceptionCheck()) {
+        jni->ExceptionClear();
+        result = -1;
+    }
+    original_ForceEarlyReturnInt(env, thread, result);
+    if (arg0 != nullptr) jni->DeleteLocalRef(arg0);
+    if (arg1 != nullptr) jni->DeleteLocalRef(arg1);
+    static volatile LONG dispatch_count = 0;
+    const LONG count = InterlockedIncrement(&dispatch_count);
+    if (count <= 8 || count % 1024 == 0) {
+        logf("NATIVE_EVENT dispatch event=%d result=%d count=%ld",
+             event, result, count);
+    }
+}
 
 static bool register_force_kill_native(JNIEnv* jni, jclass klass) {
     if (g_force_kill_native_registered) {
@@ -1753,6 +1885,10 @@ static void JNICALL shell_tooltip_breakpoint(
 
 static void JNICALL eventbus_register_breakpoint(
         jvmtiEnv* env, JNIEnv* jni, jthread thread, jmethodID method, jlocation) {
+    if (method != nullptr && method == g_event_dispatch_method) {
+        dispatch_native_event(env, jni, thread);
+        return;
+    }
     if (health_zero_method_contains(method)) {
         jobject self = nullptr;
         if (!breakpoint_player_this(env, jni, thread, &self)) {
@@ -1981,7 +2117,19 @@ static void JNICALL eventbus_register_breakpoint(
             jni->ExceptionClear();
         }
     }
-    bool allowed = is_jdk_platform_class(class_name) ||
+    bool genuine_jdk = false;
+    if (is_jdk_platform_class(class_name) && env != nullptr) {
+        jobject loader = nullptr;
+        if (original_GetClassLoader(env, target_class, &loader) ==
+                JVMTI_ERROR_NONE) {
+            genuine_jdk =
+                    is_trusted_jdk_class_loader(env, jni, loader);
+            if (loader != nullptr) {
+                jni->DeleteLocalRef(loader);
+            }
+        }
+    }
+    bool allowed = genuine_jdk ||
             is_platform_dependency_class(class_name) ||
             class_name.find("wakaba.hiiro.jvmtikiller.") == 0;
     if (!allowed) {
@@ -2039,6 +2187,9 @@ static void JNICALL profile_class_prepare(
         return;
     }
     std::string class_name = internal_class_name(env, klass);
+    if (class_name == "wakaba/hiiro/jvmtikiller/jni/NativeEventDispatch") {
+        register_event_dispatch_method(env, klass);
+    }
     if (class_name == "net/minecraft/world/entity/LivingEntity") {
         register_health_helper(jni, klass);
     }
@@ -2055,10 +2206,6 @@ static void JNICALL profile_class_prepare(
                 jni->DeleteGlobalRef(global);
             }
         }
-    }
-    if (class_name == "wakaba/hiiro/jvmtikiller/jni/CommandGuard") {
-        register_force_kill_native(jni, klass);
-        return;
     }
     if (class_name == "net/minecraft/network/Connection") {
         install_disconnect_packet_guard(env, jni, klass);
@@ -3234,8 +3381,8 @@ static bool should_log_emulate_event() {
 }
 
 static void JNICALL cache_class_file_load_hook_inner(
-        jvmtiEnv* env, JNIEnv*, jclass klass, jobject, const char* name,
-        jobject, jint data_length, const unsigned char* data,
+        jvmtiEnv* env, JNIEnv* jni, jclass klass, jobject loader,
+        const char* name, jobject, jint data_length, const unsigned char* data,
         jint* new_length, unsigned char** new_data) {
     if (new_length != nullptr) {
         *new_length = 0;
@@ -3302,6 +3449,8 @@ static void JNICALL cache_class_file_load_hook_inner(
     std::vector<unsigned char> incoming(data, data + data_length);
     std::string java_name = key;
     std::replace(java_name.begin(), java_name.end(), '/', '.');
+    const bool genuine_jdk = is_jdk_platform_class(java_name) &&
+            is_trusted_jdk_class_loader(env, jni, loader);
     auto contains_api = [&](const char* text) {
         const auto* pattern = reinterpret_cast<const unsigned char*>(text);
         return std::search(incoming.begin(), incoming.end(),
@@ -3313,7 +3462,7 @@ static void JNICALL cache_class_file_load_hook_inner(
             contains_api("org/lwjgl/glfw/GLFW");
     if (render_candidate) {
         logf("JAVA_RENDER_SCAN name=%s platform=%d bytes=%d",
-             key.c_str(), is_jdk_platform_class(java_name) ||
+             key.c_str(), genuine_jdk ||
                      is_platform_dependency_class(java_name), data_length);
     }
     bool screen_guarded = false;
@@ -3336,7 +3485,7 @@ static void JNICALL cache_class_file_load_hook_inner(
         }
     }
     bool health_neutralised = false;
-    if (!is_jdk_platform_class(java_name) &&
+    if (!genuine_jdk &&
         !is_platform_dependency_class(java_name) &&
         java_name.find("wakaba.hiiro.jvmtikiller.") != 0) {
         std::vector<unsigned char> health_neutralized;
@@ -4507,9 +4656,11 @@ static jvmtiError JNICALL hooked_set_event_mode(
         jvmtiEnv* env, jvmtiEventMode mode, jvmtiEvent event, jthread thread, ...) {
     mark_module_for_neutralization(_ReturnAddress());
     bool private_env = classify_private_env(env, "SetEventNotificationMode");
-    if (event == JVMTI_EVENT_CLASS_FILE_LOAD_HOOK &&
-        mode == JVMTI_DISABLE && env == g_env) {
-        logf("CFLH_GUARD blocked disable on primary env=%p", env);
+    if (env == g_env && mode == JVMTI_DISABLE &&
+        (event == JVMTI_EVENT_CLASS_FILE_LOAD_HOOK ||
+         event == JVMTI_EVENT_BREAKPOINT ||
+         event == JVMTI_EVENT_CLASS_PREPARE)) {
+        logf("CFLH_GUARD blocked disable on primary env=%p event=%d", env, event);
         return JVMTI_ERROR_NONE;
     }
     bool allowed = event == JVMTI_EVENT_CLASS_FILE_LOAD_HOOK ||
@@ -7261,6 +7412,33 @@ static bool is_jdk_platform_class(const std::string& name) {
            starts_with(name, "com.sun.");
 }
 
+// A class name alone is not proof of a JDK class: a mod can ship classes under
+// jdk.*, java.*, sun.* or com.sun.* and would otherwise be skipped by the
+// platform-class filters.  Trust only the bootstrap loader and the JDK
+// platform class loader for those prefixes.
+static bool is_trusted_jdk_class_loader(
+        jvmtiEnv* env, JNIEnv* jni, jobject loader) {
+    if (loader == nullptr) {
+        return true;
+    }
+    if (env == nullptr || jni == nullptr) {
+        return false;
+    }
+    jclass loader_class = jni->GetObjectClass(loader);
+    if (loader_class == nullptr) {
+        jni->ExceptionClear();
+        return false;
+    }
+    const std::string loader_name = internal_class_name(env, loader_class);
+    jni->DeleteLocalRef(loader_class);
+    if (jni->ExceptionCheck()) {
+        jni->ExceptionClear();
+    }
+    return loader_name ==
+                   "jdk/internal/loader/ClassLoaders$PlatformClassLoader" ||
+           loader_name == "sun/misc/Launcher$ExtClassLoader";
+}
+
 static bool is_platform_dependency_class(const std::string& name) {
     static const char* prefixes[] = {
         "org.lwjgl.", "com.sun.jna.", "net.minecraft.",
@@ -7376,9 +7554,24 @@ static jint JNICALL hooked_register_natives(
     }
     log_caller("JNI RegisterNatives", caller);
     if (is_jdk_platform_class(class_name)) {
-        logf("JNI NATIVE platform-rebind blocked class=%s count=%d -> SILENT_SUCCESS",
+        jobject loader = nullptr;
+        bool genuine_jdk = true;
+        if (g_env != nullptr &&
+            original_GetClassLoader(g_env, klass, &loader) ==
+                    JVMTI_ERROR_NONE) {
+            genuine_jdk =
+                    is_trusted_jdk_class_loader(g_env, jni_env, loader);
+            if (loader != nullptr) {
+                jni_env->DeleteLocalRef(loader);
+            }
+        }
+        if (genuine_jdk) {
+            logf("JNI NATIVE platform-rebind blocked class=%s count=%d -> SILENT_SUCCESS",
+                 class_name.c_str(), count);
+            return JNI_OK;
+        }
+        logf("JNI NATIVE jdk-prefixed third-party class=%s count=%d -> FORWARD",
              class_name.c_str(), count);
-        return JNI_OK;
     }
     if (is_platform_dependency_class(class_name)) {
         logf("JNI NATIVE platform-dependency allowed class=%s count=%d -> FORWARD",
@@ -8632,6 +8825,7 @@ static void start_stack_profile_monitor() {
 // ---------------------------------------------------------------------------
 static HHOOK g_force_kill_hotkey_hook = nullptr;
 static DWORD g_force_kill_hotkey_thread = 0;
+static bool g_force_kill_hotkey_hook_enabled = true;
 static volatile LONG g_force_kill_hotkey_down = 0;
 static volatile LONG g_force_kill_hotkey_started = 0;
 static volatile LONG g_force_kill_hotkey_triggers = 0;
@@ -8752,6 +8946,11 @@ static LRESULT CALLBACK force_kill_keyboard_proc(
 }
 
 static DWORD WINAPI force_kill_hotkey_worker(void*) {
+    if (!g_force_kill_hotkey_hook_enabled) {
+        logf("FORCE_KILL_HOTKEY hook disabled; polling only");
+        g_force_kill_hotkey_thread = 0;
+        return 0;
+    }
     MSG message{};
     PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
     g_force_kill_hotkey_thread = GetCurrentThreadId();
@@ -8783,9 +8982,38 @@ static DWORD WINAPI force_kill_hotkey_worker(void*) {
     return 0;
 }
 
+// Independent fallback for environments that remove or replace the low-level
+// keyboard hook.  Both the hook callback and this poller claim the same
+// g_force_kill_hotkey_down edge, so a working hook does not double-trigger.
+static DWORD WINAPI force_kill_hotkey_poll_worker(void*) {
+    logf("FORCE_KILL_HOTKEY polling active key=VK_RCONTROL interval=10ms");
+    while (g_installed) {
+        const bool down =
+                (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
+        if (down) {
+            if (InterlockedCompareExchange(
+                        &g_force_kill_hotkey_down, 1, 0) == 0) {
+                force_kill_hotkey_fire();
+            }
+        } else {
+            InterlockedExchange(&g_force_kill_hotkey_down, 0);
+        }
+        Sleep(10);
+    }
+    return 0;
+}
+
 static void start_force_kill_hotkey_monitor() {
     if (InterlockedCompareExchange(&g_force_kill_hotkey_started, 1, 0) != 0) {
         return;
+    }
+    HANDLE poll_thread = CreateThread(
+            nullptr, 0, force_kill_hotkey_poll_worker, nullptr, 0, nullptr);
+    if (poll_thread != nullptr) {
+        CloseHandle(poll_thread);
+    } else {
+        logf("FORCE_KILL_HOTKEY polling failed to start error=%lu",
+             GetLastError());
     }
     HANDLE thread = CreateThread(
             nullptr, 0, force_kill_hotkey_worker, nullptr, 0, nullptr);
@@ -8878,12 +9106,19 @@ static DWORD WINAPI cflh_guard_worker(void*) {
             jvmtiError event_error = original_set_event_mode(
                     g_env, JVMTI_ENABLE,
                     JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
+            jvmtiError breakpoint_error = original_set_event_mode(
+                    g_env, JVMTI_ENABLE, JVMTI_EVENT_BREAKPOINT, nullptr);
+            jvmtiError prepare_error = original_set_event_mode(
+                    g_env, JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
             const LONG count = InterlockedIncrement(&g_cflh_guard_restores);
             if (callbacks_error != JVMTI_ERROR_NONE ||
-                event_error != JVMTI_ERROR_NONE || count <= 4 ||
+                event_error != JVMTI_ERROR_NONE ||
+                breakpoint_error != JVMTI_ERROR_NONE ||
+                prepare_error != JVMTI_ERROR_NONE || count <= 4 ||
                 count % 1024 == 0) {
-                logf("CFLH_GUARD restore count=%ld callbacks=%d event=%d",
-                     count, callbacks_error, event_error);
+                logf("CFLH_GUARD restore count=%ld callbacks=%d cflh=%d breakpoint=%d prepare=%d",
+                     count, callbacks_error, event_error,
+                     breakpoint_error, prepare_error);
             }
         }
         Sleep(500);
@@ -8941,6 +9176,50 @@ static bool parse_intercept_option(const char* options) {
     return enabled;
 }
 
+static bool parse_hotkey_hook_option(const char* options) {
+    bool enabled = true;
+    if (options == nullptr || *options == '\0') {
+        return enabled;
+    }
+    std::string text(options);
+    std::transform(text.begin(), text.end(), text.begin(),
+        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t comma = text.find(',', start);
+        std::string token = text.substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start);
+        while (!token.empty() &&
+               std::isspace(static_cast<unsigned char>(token.front()))) {
+            token.erase(token.begin());
+        }
+        while (!token.empty() &&
+               std::isspace(static_cast<unsigned char>(token.back()))) {
+            token.pop_back();
+        }
+        if (token == "hook=0" || token == "hook=false" ||
+            token == "hook=no" || token == "hook=off" ||
+            token == "hotkeyhook=0" || token == "hotkeyhook=false" ||
+            token == "hotkeyhook=no" || token == "hotkeyhook=off" ||
+            token == "hotkey_hook=0" || token == "hotkey_hook=false" ||
+            token == "hotkey_hook=no" || token == "hotkey_hook=off") {
+            enabled = false;
+        } else if (token == "hook=1" || token == "hook=true" ||
+                   token == "hook=yes" || token == "hook=on" ||
+                   token == "hotkeyhook=1" || token == "hotkeyhook=true" ||
+                   token == "hotkeyhook=yes" || token == "hotkeyhook=on" ||
+                   token == "hotkey_hook=1" || token == "hotkey_hook=true" ||
+                   token == "hotkey_hook=yes" || token == "hotkey_hook=on") {
+            enabled = true;
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return enabled;
+}
+
 static bool compute_intercept_enabled(JavaVM* vm) {
     bool enabled = g_agent_intercept;
     wchar_t value[16]{};
@@ -8987,7 +9266,7 @@ static jlong install_jvmti(bool log_class_hooks, bool log_all_jvmti, jlong self_
     g_log_all_jvmti = log_all_jvmti;
     g_self_heal_delay_ms = self_heal_delay_ms < 0 ? 0 : static_cast<ULONGLONG>(self_heal_delay_ms);
     if (g_vm == nullptr) {
-        logf("INSTALL failed: JavaVM was not captured by JNI_OnLoad");
+        logf("INSTALL failed: JavaVM was not captured by Agent_OnLoad");
         return 0;
     }
     g_intercept_enabled = compute_intercept_enabled(g_vm);
@@ -9090,7 +9369,6 @@ static jlong install_jvmti(bool log_class_hooks, bool log_all_jvmti, jlong self_
     g_env = env;
     g_table = table;
     setup_class_byte_cache();
-    register_force_kill_native_loaded();
     void* callbacks_trampoline = patch_entry_with_trampoline(
         reinterpret_cast<void*>(original_set_callbacks),
         reinterpret_cast<void*>(hooked_set_callbacks), "SetEventCallbacks",
@@ -10466,8 +10744,25 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*)
     init_log_file();
     g_vm = vm;
     g_agent_intercept = parse_intercept_option(options);
-    logf("Agent_OnLoad JavaVM=%p options=%s intercept=%d", vm,
-         options == nullptr ? "<none>" : options, g_agent_intercept ? 1 : 0);
+    g_force_kill_hotkey_hook_enabled = parse_hotkey_hook_option(options);
+    wchar_t hotkey_hook_value[16]{};
+    const DWORD hotkey_hook_length = GetEnvironmentVariableW(
+            L"JVMTIKILLER_HOTKEY_HOOK", hotkey_hook_value,
+            static_cast<DWORD>(sizeof(hotkey_hook_value) /
+                               sizeof(hotkey_hook_value[0])));
+    if (hotkey_hook_length > 0) {
+        const wchar_t first = hotkey_hook_value[0];
+        if (first == L'0' || first == L'f' || first == L'F' ||
+            first == L'n' || first == L'N') {
+            g_force_kill_hotkey_hook_enabled = false;
+        } else if (first == L'1' || first == L't' || first == L'T' ||
+                   first == L'y' || first == L'Y') {
+            g_force_kill_hotkey_hook_enabled = true;
+        }
+    }
+    logf("Agent_OnLoad JavaVM=%p options=%s intercept=%d hotkeyHook=%d", vm,
+         options == nullptr ? "<none>" : options, g_agent_intercept ? 1 : 0,
+         g_force_kill_hotkey_hook_enabled ? 1 : 0);
     jlong installed = install_jvmti(false, false, 5000);
     if (installed == 0) {
         logf("Agent_OnLoad failed");
@@ -10475,27 +10770,4 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*)
     }
     logf("Agent_OnLoad SUCCESS env=0x%llX", static_cast<unsigned long long>(installed));
     return JNI_OK;
-}
-
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
-    init_log_file();
-    g_vm = vm;
-    wchar_t module_path[MAX_PATH]{};
-    HMODULE module = nullptr;
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&JNI_OnLoad), &module);
-    if (module != nullptr) {
-        GetModuleFileNameW(module, module_path, MAX_PATH);
-    }
-    logf("JNI_OnLoad JavaVM=%p module=%p path=%ls", vm, module, module_path);
-    return JNI_VERSION_1_8;
-}
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_wakaba_hiiro_jvmtikiller_jni_NativeBridge_install0(
-        JNIEnv*, jobject, jboolean log_class_hooks, jboolean log_all_jvmti,
-        jlong self_heal_delay_ms) {
-    return install_jvmti(log_class_hooks == JNI_TRUE, log_all_jvmti == JNI_TRUE,
-                         self_heal_delay_ms);
 }

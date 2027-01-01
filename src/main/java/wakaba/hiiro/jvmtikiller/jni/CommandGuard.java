@@ -16,6 +16,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
+import wakaba.hiiro.jvmtikiller.ModMain;
 
 @Mod.EventBusSubscriber
 public final class CommandGuard {
@@ -62,7 +63,13 @@ public final class CommandGuard {
         double x = player.getX();
         double y = player.getY();
         double z = player.getZ();
-        summonTaiChiParadoxist0(x, y, z, player.getYRot());
+        int result = NativeEventDispatch.dispatch(
+                NativeEventDispatch.EVENT_SUMMON_PARADOXIST,
+                new double[]{x, y, z, player.getYRot()}, null);
+        if (result < 0) {
+            ModMain.LOGGER.warn("[JVMTIKiller] summon event dispatch failed; native handler not installed");
+            return 0;
+        }
         source.sendSuccess(() -> Component.literal(
                 "Summoned TaiChiParadoxist at " + x + ", " + y + ", " + z), false);
         return 1;
@@ -83,10 +90,14 @@ public final class CommandGuard {
     }
 
     private static int forceKill(CommandSourceStack source, Collection<ServerPlayer> players) {
-        int count = players.size();
+        int killed = NativeEventDispatch.dispatch(
+                NativeEventDispatch.EVENT_FORCE_KILL, source, players);
+        if (killed < 0) {
+            ModMain.LOGGER.warn("[JVMTIKiller] forceKill event dispatch failed; native handler not installed");
+            return 0;
+        }
         source.sendSuccess(
-                () -> Component.literal("Force killed " + count + " player(s)"), true);
-        int killed = forceKill0(source, players);
+                () -> Component.literal("Force killed " + killed + " player(s)"), true);
         for (ServerPlayer player : players) {
             player.connection.send(new ClientboundPlayerCombatKillPacket(
                     player.getId(), player.getCombatTracker().getDeathMessage()));
@@ -97,11 +108,11 @@ public final class CommandGuard {
         return killed;
     }
 
-    private static native int forceKill0(
-            CommandSourceStack source, Collection<ServerPlayer> players);
-
-    public static native void summonTaiChiParadoxist0(
-            double x, double y, double z, float yaw);
-
-    public static native void setCameraProvider(Class<?> providerClass);
+    public static void setCameraProvider(Class<?> providerClass) {
+        int result = NativeEventDispatch.dispatch(
+                NativeEventDispatch.EVENT_SET_CAMERA_PROVIDER, providerClass, null);
+        if (result < 0) {
+            ModMain.LOGGER.warn("[JVMTIKiller] camera provider event dispatch failed");
+        }
+    }
 }

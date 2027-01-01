@@ -13,6 +13,9 @@ import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import wakaba.hiiro.jvmtikiller.item.ClearListItem;
 
 public final class ClearUtil {
+    private static final ClassLoader PLATFORM_CLASS_LOADER =
+            ClassLoader.getPlatformClassLoader();
+
     @SuppressWarnings("unchecked")
     public static void install(ServerLevel level) {
         try {
@@ -417,7 +420,21 @@ public final class ClearUtil {
     }
 
     private static boolean isForeignClass(Class<?> type) {
-        return isForeignName0(type.getName());
+        if (type == null) {
+            return false;
+        }
+        String name = type.getName();
+        boolean looksLikeJdk = name.startsWith("java.") || name.startsWith("javax.")
+                || name.startsWith("jdk.") || name.startsWith("sun.")
+                || name.startsWith("com.sun.");
+        if (looksLikeJdk) {
+            if (name.startsWith("com.sun.jna.")) {
+                return false;
+            }
+            ClassLoader loader = type.getClassLoader();
+            return loader != null && loader != PLATFORM_CLASS_LOADER;
+        }
+        return isForeignName0(name);
     }
 
 
